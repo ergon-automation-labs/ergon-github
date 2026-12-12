@@ -6,6 +6,22 @@ defmodule BotArmyGitHub.GitHub.Client do
   @api_base "https://api.github.com"
   @timeout_ms 10_000
 
+  @doc """
+  Whether a GitHub token reaches this process.
+
+  Read at boot so the log says which way the API is being called (2026-12-12).
+  The token used to sit in `/etc/bot_army/github.config.exs`, which no code here
+  reads, so every call was anonymous for as long as that file existed and
+  nothing said so.
+  """
+  def token_configured? do
+    case System.get_env("GITHUB_TOKEN") do
+      nil -> false
+      "" -> false
+      _ -> true
+    end
+  end
+
   def get_pr(owner, repo, number) do
     url = "#{@api_base}/repos/#{owner}/#{repo}/pulls/#{number}"
     headers = build_headers()

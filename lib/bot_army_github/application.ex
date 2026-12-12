@@ -10,6 +10,8 @@ defmodule BotArmyGithub.Application do
   Observability: see `PulsePublisher` — fleet UIs keyed on Synapse hydration should use `system.health` freshness (90s), not pulse interval alone.
   """
 
+  require Logger
+
   use Application
 
   @dialyzer {:nowarn_function,
@@ -19,7 +21,8 @@ defmodule BotArmyGithub.Application do
                {:maybe_add_consumer, 1},
                {:maybe_add_http_server, 1},
                {:maybe_add_workers, 1},
-               {:maybe_add_docs_search_responder, 1}
+               {:maybe_add_docs_search_responder, 1},
+               {:log_token_status, 0}
              ]}
 
   @env Mix.env()
@@ -28,6 +31,8 @@ defmodule BotArmyGithub.Application do
   def start(_type, _args) do
     # Note: BotArmyLibraryRuntime.Telemetry and BotArmyLibraryRuntime.NATS.Connection are started
     # by bot_army_runtime automatically — do not add them here.
+
+    log_token_status()
 
     children =
       []
@@ -40,6 +45,21 @@ defmodule BotArmyGithub.Application do
 
     opts = [strategy: :one_for_one, name: BotArmyGithub.Supervisor]
     Supervisor.start_link(children, opts)
+  end
+
+  # One line at boot so an anonymous API is visible in the log instead of being
+  # inferred from a config file nobody reads (2026-12-12).
+  defp log_token_status do
+    if @env == :test do
+      :ok
+    else
+      status =
+        if BotArmyGitHub.GitHub.Client.token_configured?(),
+          do: "present",
+          else: "MISSING — GitHub API calls will be anonymous (60 req/h)"
+
+      Logger.info("[Config] GITHUB_TOKEN is #{status}")
+    end
   end
 
   defp maybe_add_repo(children) do
