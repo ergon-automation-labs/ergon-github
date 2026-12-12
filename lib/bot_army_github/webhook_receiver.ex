@@ -6,26 +6,46 @@ defmodule BotArmyGithub.WebhookReceiver do
 
   plug(Plug.Logger)
 
-  plug(Plug.Parsers,
-    parsers: [:json],
-    pass: ["application/json"],
-    json_decoder: Jason
-  )
-
   plug(:match)
   plug(:dispatch)
 
+  # No Plug.Parsers here on purpose. A signature is an HMAC over the *bytes GitHub sent*,
+  # and a parser that has already decoded those bytes leaves nothing to check the
+  # signature against. So the route reads the raw body itself and verifies first.
+  @max_body 2_000_000
+
   post "/" do
-    payload = conn.body_params |> ensure_map()
+    case read_raw_body(conn) do
+      {:ok, raw, conn} ->
+        case verify_webhook(conn, raw) do
+          :ok ->
+            case Jason.decode(raw) do
+              {:ok, payload} when is_map(payload) ->
+                handle_webhook(conn, payload)
+                send_resp(conn, 202, "accepted")
 
-    case verify_webhook(conn, payload) do
-      :ok ->
-        handle_webhook(payload)
-        send_resp(conn, 202, "accepted")
+              _ ->
+                Logger.warning("github.webhook.invalid_json")
+                send_resp(conn, 400, "invalid_json")
+            end
 
-      :invalid ->
-        Logger.warning("github.webhook.invalid_signature")
-        send_resp(conn, 401, "invalid_signature")
+          {:error, :not_configured} ->
+            # Fail closed. github.webhook.secret_not_configured used to return :ok, which
+            # meant an endpoint on the LAN accepted any POST that looked like JSON and
+            # published whatever it said. No secret is arranged, so no request is trusted.
+            Logger.error("github.webhook.secret_not_configured")
+            send_resp(conn, 503, "webhook_secret_not_configured")
+
+          {:error, :invalid} ->
+            Logger.warning("github.webhook.invalid_signature")
+            send_resp(conn, 401, "invalid_signature")
+        end
+
+      {:error, :too_large} ->
+        send_resp(conn, 413, "body_too_large")
+
+      {:error, reason} ->
+        send_resp(conn, 400, "unreadable_body: #{inspect(reason)}")
     end
   end
 
@@ -33,27 +53,71 @@ defmodule BotArmyGithub.WebhookReceiver do
     send_resp(conn, 404, "not_found")
   end
 
-  defp verify_webhook(conn, _payload) do
-    signature = List.first(Plug.Conn.get_req_header(conn, "x-hub-signature-256"))
-    secret = System.get_env("GITHUB_WEBHOOK_SECRET")
+  @doc """
+  Verify `x-hub-signature-256` against the raw body, with the configured secret.
 
-    cond do
-      is_nil(secret) or secret == "" ->
-        Logger.warning("github.webhook.secret_not_configured")
-        :ok
+  Three outcomes, and the middle one is the point: `{:error, :not_configured}` means the
+  caller must refuse. A receiver that treats "no secret" as "verified" is not a receiver
+  with an optional feature; it is an open door that logs a warning.
 
-      is_nil(signature) ->
-        :invalid
+  The `true -> :ok` branch this replaces was a stub that logged nothing, so even a
+  configured secret verified nothing.
+  """
+  def verify_webhook(conn, raw_body) when is_binary(raw_body) do
+    case System.get_env("GITHUB_WEBHOOK_SECRET") do
+      secret when is_binary(secret) and secret != "" ->
+        conn
+        |> Plug.Conn.get_req_header("x-hub-signature-256")
+        |> List.first()
+        |> matches_hmac?(secret, raw_body)
 
-      true ->
-        # Verify HMAC-SHA256 signature
-        :ok
+      _ ->
+        {:error, :not_configured}
     end
   end
 
-  defp handle_webhook(payload) do
+  defp matches_hmac?("sha256=" <> sent, secret, raw_body) do
+    expected =
+      :crypto.mac(:hmac, :sha256, secret, raw_body)
+      |> Base.encode16(case: :lower)
+
+    if byte_size(sent) == byte_size(expected) and
+         Plug.Crypto.secure_compare(String.downcase(sent), expected) do
+      :ok
+    else
+      {:error, :invalid}
+    end
+  end
+
+  defp matches_hmac?(_signature, _secret, _raw_body), do: {:error, :invalid}
+
+  defp read_raw_body(conn, acc \\ "") do
+    case Plug.Conn.read_body(conn, length: @max_body, read_length: 100_000, read_timeout: 5_000) do
+      {:ok, chunk, conn} ->
+        {:ok, acc <> chunk, conn}
+
+      {:more, chunk, _conn} when byte_size(acc) + byte_size(chunk) > @max_body ->
+        {:error, :too_large}
+
+      {:more, chunk, conn} ->
+        read_body(conn, acc <> chunk)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  # The event name is a *header* (`x-github-event`). Reading it out of the body — as this
+  # did — yielded "webhook" for every request, so every event fell through to the
+  # unhandled branch and no webhook ever published anything.
+  defp handle_webhook(conn, payload) do
     event_type = Map.get(payload, "action", Map.get(payload, "zen", "unknown"))
-    event_name = Map.get(payload, "X-GitHub-Event", "webhook")
+
+    event_name =
+      conn
+      |> Plug.Conn.get_req_header("x-github-event")
+      |> List.first()
+      |> Kernel.||("webhook")
 
     repo = Map.get(payload, "repository", %{})
     repo_name = Map.get(repo, "full_name", "unknown/unknown")
@@ -151,7 +215,4 @@ defmodule BotArmyGithub.WebhookReceiver do
         Logger.error("github.webhook.publish_failed", reason: inspect(reason), subject: subject)
     end
   end
-
-  defp ensure_map(%{} = map), do: map
-  defp ensure_map(_), do: %{}
 end
