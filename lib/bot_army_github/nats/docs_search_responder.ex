@@ -42,16 +42,25 @@ defmodule BotArmyGithub.NATS.DocsSearchResponder do
     # supervisor waits on the first child, so a walk of the checkout held the
     # whole bot hostage while the webhook port stayed shut. The door answers with
     # an empty index until a build lands.
-    conn = GenServer.call(BotArmyLibraryRuntime.NATS.Connection, :get_connection, 5000)
+    # `:get_connection` replies `{:ok, conn}` (or `{:error, :not_connected}`), and
+    # Gnat.sub wants the connection itself: passing the tuple raised
+    # `FunctionClauseError in GenServer.whereis/1` inside Gnat.sub — the crash that
+    # kept this child from starting even after the child_spec existed.
+    case GenServer.call(BotArmyLibraryRuntime.NATS.Connection, :get_connection, 5_000) do
+      {:ok, conn} ->
+        with {:ok, _} <- Gnat.sub(conn, self(), "github.docs.search"),
+             {:ok, _} <- Gnat.sub(conn, self(), "github.docs.stats") do
+          Logger.info("[DocsSearchResponder] Subscribed to search and stats queries")
+          maybe_build_index(Keyword.get(opts, :repo_path))
+          {:ok, %{index: IndexBuilder.new_index(), conn: conn}}
+        else
+          error ->
+            Logger.error("[DocsSearchResponder] Failed to subscribe: #{inspect(error)}")
+            {:error, error}
+        end
 
-    with {:ok, _} <- Gnat.sub(conn, self(), "github.docs.search"),
-         {:ok, _} <- Gnat.sub(conn, self(), "github.docs.stats") do
-      Logger.info("[DocsSearchResponder] Subscribed to search and stats queries")
-      maybe_build_index(Keyword.get(opts, :repo_path))
-      {:ok, %{index: IndexBuilder.new_index(), conn: conn}}
-    else
       error ->
-        Logger.error("[DocsSearchResponder] Failed to subscribe: #{inspect(error)}")
+        Logger.error("[DocsSearchResponder] No NATS connection: #{inspect(error)}")
         {:error, error}
     end
   end
