@@ -12,6 +12,22 @@ defmodule BotArmyGithub.NATS.DocsSearchResponder do
   alias BotArmyGithub.Indexing.IndexBuilder
 
   @doc """
+  Explicit child spec (2026-12-12). This module starts a GenServer by hand and
+  does not `use GenServer`, so it had no `child_spec/1`. The supervisor was
+  handed `{Module, args}`, which Elixir rejects with
+
+      The module BotArmyGithub.NATS.DocsSearchResponder was given as a child to a
+      supervisor and does not implement child_spec/1
+
+  and `BotArmyGithub.Application.start/2` exited. Measured on air: 31,718
+  such exits in `/var/log/bot_army/github_bot.log` — the bot was in a restart
+  loop, so its webhook receiver, its PR/issue consumers and its pulse never ran.
+  """
+  def child_spec(opts) do
+    %{id: __MODULE__, start: {__MODULE__, :start_link, [opts]}}
+  end
+
+  @doc """
   Start the responder and subscribe to search queries.
 
   This handler maintains an in-memory index and responds to search requests.
@@ -23,24 +39,35 @@ defmodule BotArmyGithub.NATS.DocsSearchResponder do
   def init(opts) do
     repo_path = Keyword.get(opts, :repo_path, "/Users/abby/code")
 
-    case IndexBuilder.build_from_repo(repo_path) do
-      {:ok, index} ->
-        Logger.info("[DocsSearchResponder] Index built from #{repo_path}")
+    # A side job must not decide whether the bot runs (2026-12-12). The index is
+    # built from a checkout that the service user may not be able to read
+    # (`bot_army` cannot read /Users/abby/code), and returning `{:error, _}` here
+    # failed the whole application start. Answer search with an empty index
+    # instead: a degraded door beats a dead bot.
+    index =
+      case IndexBuilder.build_from_repo(repo_path) do
+        {:ok, index} ->
+          Logger.info("[DocsSearchResponder] Index built from #{repo_path}")
+          index
 
-        conn = GenServer.call(BotArmyLibraryRuntime.NATS.Connection, :get_connection, 5000)
+        error ->
+          Logger.warning(
+            "[DocsSearchResponder] No index from #{repo_path} (#{inspect(error)}); " <>
+              "answering search with an empty index"
+          )
 
-        with {:ok, _} <- Gnat.sub(conn, self(), "github.docs.search"),
-             {:ok, _} <- Gnat.sub(conn, self(), "github.docs.stats") do
-          Logger.info("[DocsSearchResponder] Subscribed to search and stats queries")
-          {:ok, %{index: index, conn: conn}}
-        else
-          error ->
-            Logger.error("[DocsSearchResponder] Failed to subscribe: #{inspect(error)}")
-            {:error, error}
-        end
+          IndexBuilder.new_index()
+      end
 
+    conn = GenServer.call(BotArmyLibraryRuntime.NATS.Connection, :get_connection, 5000)
+
+    with {:ok, _} <- Gnat.sub(conn, self(), "github.docs.search"),
+         {:ok, _} <- Gnat.sub(conn, self(), "github.docs.stats") do
+      Logger.info("[DocsSearchResponder] Subscribed to search and stats queries")
+      {:ok, %{index: index, conn: conn}}
+    else
       error ->
-        Logger.error("[DocsSearchResponder] Failed to build index: #{inspect(error)}")
+        Logger.error("[DocsSearchResponder] Failed to subscribe: #{inspect(error)}")
         {:error, error}
     end
   end
