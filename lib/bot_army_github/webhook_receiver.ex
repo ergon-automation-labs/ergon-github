@@ -100,7 +100,7 @@ defmodule BotArmyGithub.WebhookReceiver do
         {:error, :too_large}
 
       {:more, chunk, conn} ->
-        read_body(conn, acc <> chunk)
+        read_raw_body(conn, acc <> chunk)
 
       {:error, reason} ->
         {:error, reason}
