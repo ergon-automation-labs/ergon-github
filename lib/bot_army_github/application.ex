@@ -100,8 +100,11 @@ defmodule BotArmyGithub.Application do
     if @env == :test do
       children
     else
-      repo_path =
-        Application.get_env(:bot_army_github, :ingestor_repo_path, "/Users/abby/code/elixir_bots")
+      # nil by default (2026-12-12): indexing a checkout the service user cannot
+      # read failed the application start, so `github.docs.*` answered nothing and
+      # the bot crash-looped. Set `ingestor_repo_path` where a readable checkout
+      # exists; until then search answers with an empty index.
+      repo_path = Application.get_env(:bot_army_github, :ingestor_repo_path, nil)
 
       [{BotArmyGithub.NATS.DocsSearchResponder, [repo_path: repo_path]} | children]
     end

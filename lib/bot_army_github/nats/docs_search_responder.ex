@@ -37,39 +37,58 @@ defmodule BotArmyGithub.NATS.DocsSearchResponder do
   end
 
   def init(opts) do
-    repo_path = Keyword.get(opts, :repo_path, "/Users/abby/code")
-
-    # A side job must not decide whether the bot runs (2026-12-12). The index is
-    # built from a checkout that the service user may not be able to read
-    # (`bot_army` cannot read /Users/abby/code), and returning `{:error, _}` here
-    # failed the whole application start. Answer search with an empty index
-    # instead: a degraded door beats a dead bot.
-    index =
-      case IndexBuilder.build_from_repo(repo_path) do
-        {:ok, index} ->
-          Logger.info("[DocsSearchResponder] Index built from #{repo_path}")
-          index
-
-        error ->
-          Logger.warning(
-            "[DocsSearchResponder] No index from #{repo_path} (#{inspect(error)}); " <>
-              "answering search with an empty index"
-          )
-
-          IndexBuilder.new_index()
-      end
-
+    # Subscribe first, index later (2026-12-12). Building the index in init/1 both
+    # failed the application start and, once that was fixed, blocked it: the
+    # supervisor waits on the first child, so a walk of the checkout held the
+    # whole bot hostage while the webhook port stayed shut. The door answers with
+    # an empty index until a build lands.
     conn = GenServer.call(BotArmyLibraryRuntime.NATS.Connection, :get_connection, 5000)
 
     with {:ok, _} <- Gnat.sub(conn, self(), "github.docs.search"),
          {:ok, _} <- Gnat.sub(conn, self(), "github.docs.stats") do
       Logger.info("[DocsSearchResponder] Subscribed to search and stats queries")
-      {:ok, %{index: index, conn: conn}}
+      maybe_build_index(Keyword.get(opts, :repo_path))
+      {:ok, %{index: IndexBuilder.new_index(), conn: conn}}
     else
       error ->
         Logger.error("[DocsSearchResponder] Failed to subscribe: #{inspect(error)}")
         {:error, error}
     end
+  end
+
+  # No configured checkout, no build: `ingestor_repo_path` defaults to nil because
+  # the service user (`bot_army`) cannot read /Users/abby/code, and a build that
+  # cannot succeed is a burn on every boot. A caller that wants the index sets
+  # the path.
+  defp maybe_build_index(nil), do: :ok
+
+  defp maybe_build_index(repo_path) do
+    parent = self()
+
+    Task.start(fn ->
+      index =
+        case IndexBuilder.build_from_repo(repo_path) do
+          {:ok, index} ->
+            index
+
+          error ->
+            Logger.warning(
+              "[DocsSearchResponder] No index from #{repo_path} (#{inspect(error)}); " <>
+                "search answers empty until one is built"
+            )
+
+            nil
+        end
+
+      send(parent, {:index_built, index})
+    end)
+  end
+
+  def handle_info({:index_built, nil}, state), do: {:noreply, state}
+
+  def handle_info({:index_built, index}, state) do
+    Logger.info("[DocsSearchResponder] Index ready")
+    {:noreply, %{state | index: index}}
   end
 
   def handle_info({:msg, msg}, state) do
