@@ -39,7 +39,8 @@ defmodule BotArmyGithub.NATS.Consumer do
       type: :responder,
       description: "Link issue to GTD project"
     },
-    %{subject: "github.issue.linked", type: :responder, description: "List linked issues"}
+    %{subject: "github.issue.linked", type: :responder, description: "List linked issues"},
+    %{subject: "gtd.inbox.add", type: :publish, description: "Publish event to GTD inbox"}
   ]
 
   def start_link(opts) do
